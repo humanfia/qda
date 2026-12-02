@@ -1,6 +1,7 @@
 {
   "qda_kl.scorers": [
-    "topk"
+    "topk",
+    "sglang"
   ],
   "qda.eval_suites": [
     "full",

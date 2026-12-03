@@ -284,6 +284,7 @@ def test_every_card_process_prepares_the_exporter(tmp_path):
 
 
 @pytest.mark.parametrize(("cards", "blend"), [(3, 0.0), (8, 0.0), (3, 0.25)])
+@pytest.mark.usefixtures("gloo_ranks")  # `cards` CPU ranks on gloo, one process each
 def test_expert_split_bytes_equal_rank0_solve_on_cpu(tmp_path, cards, blend):
     """The real `_Ranks` -> `_run` -> `Comm` pipeline on gloo, at N=3 and 8, stores the same checkpoint byte
     for byte whether the routed-expert solve is split (GPTQ) or rank 0 solves every bank (same statistics, so

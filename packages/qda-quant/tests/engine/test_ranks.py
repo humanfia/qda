@@ -141,7 +141,7 @@ def fake_ranks(monkeypatch):
 
 
 @pytest.mark.parametrize("nvls", [False, True])
-@pytest.mark.usefixtures("python_headers")  # the build compiles Triton's driver for the faked cards
+@pytest.mark.usefixtures("triton_driver")  # the build compiles Triton's driver for the faked cards
 def test_build_starts_ranks_before_the_plan_and_closes_them_on_a_refusal(
     fake_ranks, monkeypatch, tmp_path, nvls
 ):
@@ -160,7 +160,7 @@ def test_build_starts_ranks_before_the_plan_and_closes_them_on_a_refusal(
     assert fake_ranks == [f"start 2 nvls={nvls}", "plan", "close"]
 
 
-@pytest.mark.usefixtures("python_headers")  # the build compiles Triton's driver for the faked cards
+@pytest.mark.usefixtures("triton_driver")  # the build compiles Triton's driver for the faked cards
 def test_a_recipe_of_layer_steps_with_no_statistics_runs_on_one_card(fake_ranks, monkeypatch, tmp_path):
     """RTN on minmax has no forward pass to shard: several cards run one process on the first of them."""
     planned: list[list] = []
@@ -284,6 +284,7 @@ def test_every_card_process_prepares_the_exporter(tmp_path):
 
 
 @pytest.mark.parametrize(("cards", "blend"), [(3, 0.0), (8, 0.0), (3, 0.25)])
+@pytest.mark.usefixtures("gloo_ranks")  # `cards` CPU ranks on gloo, one process each
 def test_expert_split_bytes_equal_rank0_solve_on_cpu(tmp_path, cards, blend):
     """The real `_Ranks` -> `_run` -> `Comm` pipeline on gloo, at N=3 and 8, stores the same checkpoint byte
     for byte whether the routed-expert solve is split (GPTQ) or rank 0 solves every bank (same statistics, so

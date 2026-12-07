@@ -73,11 +73,14 @@ def forward(  # noqa: A001  # the module's own entry point, named as the module 
     ids = top_k_index.reshape(-1).to(torch.long)
     weights = top_k_weights.reshape(-1).to(hidden.dtype)
     tokens = torch.arange(t, device=device).repeat_interleave(k)
+    slots = torch.arange(k, device=device).repeat(t)
     owner = owners(module.num_experts, world, device)[ids]
-    # Sort by (expert, token): each card's experts are ONE contiguous block of ids (`owners`), so this is also
-    # owner-major in rank order, which is what the all-to-all splits need; and per token it makes the add-back
-    # order match the fused module's expert-ordered accumulation, so world=1 is bit-for-bit the fused forward.
-    order = torch.argsort(ids * t + tokens, stable=True)
+    # Sort by (expert, top-k slot, token): each card's experts are ONE contiguous block of ids (`owners`), so this is
+    # also owner-major in rank order, which is what the all-to-all splits need. Per token it makes the add-back order
+    # match the fused module's expert-ordered accumulation, and per expert it gives the rows in the fused module's
+    # `torch.where(expert_mask[e])` order: the CPU matmul's result for a row depends on the row's position in the batch
+    # under some thread counts, so world=1 is bit-for-bit the fused forward only with the same row order.
+    order = torch.argsort((ids * k + slots) * t + tokens, stable=True)
     ids, weights, tokens = ids[order], weights[order], tokens[order]
     send = torch.bincount(owner, minlength=world).tolist()
     sizes = torch.tensor(send, device=device, dtype=torch.long)

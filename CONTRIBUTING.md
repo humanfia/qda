@@ -17,7 +17,7 @@ tiny random models from `transformers` configs, so it downloads nothing and need
 
 ## Checks
 
-CI (`.github/workflows/ci.yml`) runs these on every push and pull request, on Ubuntu with no GPU. Run them before
+CI (`.github/workflows/ci.yml`) runs these on every pull request and every push to `main`, on Ubuntu with no GPU. Run them before
 you push:
 
 | check | command |
@@ -69,7 +69,17 @@ you move a page, move its entry there too.
 
 ## Pull requests
 
-- Small commits with Conventional Commit messages (`fix:`, `feat:`, `docs:`, `refactor:`).
+- One pull request is one change. It is squash-merged: `main` keeps one commit per pull request, with the
+  pull request's title as the subject and its description as the body, and its history is linear.
+- Title: `[tag] Description`, the description imperative and capitalised, no trailing period, e.g.
+  `[engine] Gather expert rows in the bank's row order`. GitHub appends ` (#N)` on merge. Tags: a package
+  (`quant`, `kl`, `agent`), a subsystem (`engine`, `gguf`, `calib`, `steps`, `arch`, `judge`, `search`, ...),
+  or `docs`, `ci`, `tests`, `deps`, `release`. Two tags when both apply: `[quant][gguf]`. `pr-title` checks it.
+- Commits inside the pull request are yours to shape; only the title and description reach `main`.
+- `main` merges only when `lint`, `typecheck`, `test`, `test-py311`, `test-py313`, `docs` and `pr-title` pass
+  and a maintainer approves.
+- A test that fails some of the time is a bug, not a flaky runner. Open an issue with the failing run, and fix it
+  or mark it skipped where it fails with the issue's link in the reason, in the same pull request that finds it.
 - Stage files by name. Never revert, stash or check out files you did not write.
 - Adding a method: [adding a method](docs/add-method.md). Adding a model family:
   [adding an architecture](docs/add-architecture.md). Adding a GPU or kernel row:

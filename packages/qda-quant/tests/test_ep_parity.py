@@ -13,6 +13,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from qda_quant.engine.dist import leave_group
 from qda_quant.solve.units import ExpertShare
 
 from .tiny import config
@@ -80,8 +81,10 @@ def _rank(rank, world, port, case, out):
         mine = ExpertShare(rank, world).experts(case["n"])
         got = _run(bank, *args, lambda b, *a: ep.forward(b, *a, mine.start, mine.stop, world, None))
         torch.save({"rows": (rows.start, rows.stop), **got}, f"{out}.{rank}")
-    finally:
-        dist.destroy_process_group()
+    except BaseException:
+        dist.destroy_process_group()  # no barrier: a peer may be blocked elsewhere
+        raise
+    leave_group()
 
 
 def _spawn(world, case, tmp_path):
@@ -116,7 +119,6 @@ def test_one_rank_is_the_bank_forward_bit_for_bit(n, tmp_path):
     ("n", "world", "skew"),
     [(8, 2, False), (64, 2, False), (64, 2, True), (10, 4, False), (64, 3, False)],
 )
-@pytest.mark.usefixtures("gloo_ranks")  # `world` spawned ranks on gloo
 def test_ranks_match_one_rank_and_train_only_their_own_experts(n, world, skew, tmp_path):
     case = _case(n, skew=skew)
     ref = _reference(case)

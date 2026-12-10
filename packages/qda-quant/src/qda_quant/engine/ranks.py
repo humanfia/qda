@@ -232,7 +232,7 @@ def _rank_main(
     from transformers import AutoModelForCausalLM, AutoModelForImageTextToText  # noqa: F401
 
     from ..cli import line_buffered_stdout
-    from .dist import Comm
+    from .dist import Comm, leave_group
     from .execute import _run, default_attention
 
     line_buffered_stdout()  # a card process's lines reach the job's log as they are printed, as the parent's do
@@ -252,8 +252,9 @@ def _rank_main(
         device_id=dev if cuda else None,
     )
     job = queues[rank].get()
-    if job is None:  # the build stopped before the layer work (a refusal, or another path)
-        dist.destroy_process_group()
+    # None: the build stopped before the layer work (a refusal, or another path), and every rank got None
+    if job is None:
+        leave_group()
         return
     # the exporter's process-wide setup (the GGUF kernel, for one) ran in the parent before this rank was
     # spawned; this rank quantizes in its own process, so it prepares here before any weight is loaded
@@ -262,4 +263,4 @@ def _rank_main(
         _run(job, dev, Comm(rank, len(job.devices), dev), print if rank == 0 else (lambda _: None))
     # only on success: after an exception a peer may be blocked in a collective, and a collective teardown here
     # would hang too; letting the exception propagate exits this process, and spawn's join stops the others
-    dist.destroy_process_group()
+    leave_group()

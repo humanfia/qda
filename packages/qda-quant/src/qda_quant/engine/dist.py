@@ -25,6 +25,18 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
+def leave_group() -> None:
+    """Wait for every rank, then tear this rank's process group down.
+
+    A rank that tears down while a peer is still exchanging with it can abort that peer: on gloo the peer's process
+    dies with "terminate called without an active exception" (SIGABRT), now and then and more often on a small
+    host. Call it only when every rank reaches it; after an error a peer may be blocked elsewhere, and the barrier
+    would wait for it.
+    """
+    dist.barrier()
+    dist.destroy_process_group()
+
+
 def shard(n: int, rank: int, world: int) -> list[int]:
     """Indices of the batches rank `rank` runs: contiguous, the same split as the in-process path."""
     return [i for i in range(n) if i * world // n == rank]

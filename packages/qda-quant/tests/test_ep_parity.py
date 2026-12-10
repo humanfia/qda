@@ -13,7 +13,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from qda_quant.engine.dist import leave_group
+from qda_quant.engine.dist import exit_rank
 from qda_quant.solve.units import ExpertShare
 
 from .tiny import config
@@ -84,7 +84,7 @@ def _rank(rank, world, port, case, out):
     except BaseException:
         dist.destroy_process_group()  # no barrier: a peer may be blocked elsewhere
         raise
-    leave_group()
+    exit_rank()
 
 
 def _spawn(world, case, tmp_path):

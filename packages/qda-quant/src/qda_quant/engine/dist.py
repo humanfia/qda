@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import socket
+import sys
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 import torch
 import torch.distributed as dist
@@ -25,16 +27,23 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def leave_group() -> None:
-    """Wait for every rank, then tear this rank's process group down.
+def exit_rank() -> NoReturn:
+    """End a spawned rank process that finished its work: wait for every rank, tear the group down, and exit.
 
-    A rank that tears down while a peer is still exchanging with it can abort that peer: on gloo the peer's process
-    dies with "terminate called without an active exception" (SIGABRT), now and then and more often on a small
-    host. Call it only when every rank reaches it; after an error a peer may be blocked elsewhere, and the barrier
-    would wait for it.
+    A rank process on gloo can die with "terminate called without an active exception" (SIGABRT) as it ends: when
+    it tears down while a peer is still exchanging with it, and, past that, in the interpreter's own teardown (no
+    Python frame left), now and then and more often on a small host such as a GitHub-hosted runner. So the barrier
+    first, then `os._exit` once the output is flushed, which skips the interpreter's teardown. A rank hands its
+    results on through the group or files it has closed, never through state that teardown would flush.
+
+    Call it only when every rank reaches it; after an error a peer may be blocked elsewhere, and the barrier would
+    wait for it.
     """
     dist.barrier()
     dist.destroy_process_group()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
 
 
 def shard(n: int, rank: int, world: int) -> list[int]:

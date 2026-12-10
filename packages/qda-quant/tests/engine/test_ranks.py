@@ -212,12 +212,15 @@ def test_a_no_statistics_build_on_two_devices_writes_the_one_device_bytes(tmp_pa
 
 def test_rank_main_sets_nvls_from_the_setting_before_it_joins(monkeypatch, tmp_path):
     """The card process sets NCCL_NVLS_ENABLE from the setting the build passes it (gloo, world 1 here)."""
+    import torch.distributed as dist
     from qda_quant.engine.ranks import _rank_main
 
     monkeypatch.setenv("NCCL_NVLS_ENABLE", "x")
+    # in this process, not a spawned one: leave the group but do not end the process (`exit_rank` would end pytest)
+    monkeypatch.setattr("qda_quant.engine.dist.exit_rank", dist.destroy_process_group)
     for nvls, want in ((False, "0"), (True, "1")):
         q = mp.get_context("spawn").SimpleQueue()
-        q.put(None)  # no job: the rank leaves the group and returns
+        q.put(None)  # no job: the rank leaves the group
         _rank_main(0, [torch.device("cpu")], [q], str(tmp_path / f"store-{nvls}"), nvls)
         assert os.environ["NCCL_NVLS_ENABLE"] == want
 

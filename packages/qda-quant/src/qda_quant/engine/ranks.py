@@ -232,7 +232,7 @@ def _rank_main(
     from transformers import AutoModelForCausalLM, AutoModelForImageTextToText  # noqa: F401
 
     from ..cli import line_buffered_stdout
-    from .dist import Comm, leave_group
+    from .dist import Comm, exit_rank
     from .execute import _run, default_attention
 
     line_buffered_stdout()  # a card process's lines reach the job's log as they are printed, as the parent's do
@@ -254,8 +254,8 @@ def _rank_main(
     job = queues[rank].get()
     # None: the build stopped before the layer work (a refusal, or another path), and every rank got None
     if job is None:
-        leave_group()
-        return
+        exit_rank()
+        return  # reached only where a test stands in for `exit_rank`
     # the exporter's process-wide setup (the GGUF kernel, for one) ran in the parent before this rank was
     # spawned; this rank quantizes in its own process, so it prepares here before any weight is loaded
     job.prepare(job.recipe)
@@ -263,4 +263,4 @@ def _rank_main(
         _run(job, dev, Comm(rank, len(job.devices), dev), print if rank == 0 else (lambda _: None))
     # only on success: after an exception a peer may be blocked in a collective, and a collective teardown here
     # would hang too; letting the exception propagate exits this process, and spawn's join stops the others
-    leave_group()
+    exit_rank()

@@ -134,9 +134,13 @@ def test_ranks_match_one_rank_and_train_only_their_own_experts(n, world, skew, t
         others = torch.ones(n, dtype=torch.bool)
         others[mine] = False
         for key in ("up", "down"):
-            # loss SUM, no averaging: the owner's gradient is the whole one-rank gradient of its experts
-            close = dict(rtol=1e-5, atol=1e-6, msg=f"rank {r} {key}")
-            torch.testing.assert_close(g[key][mine], ref[key][mine], **close)
+            # loss SUM, no averaging: the owner's gradient is the whole one-rank gradient of its experts. An
+            # expert's weight gradient sums its rows, which arrive grouped by source rank, so the fp32 sum runs
+            # in another order than one rank's: the tolerance scales with the gradient (up to ~400 here), where a
+            # fixed atol=1e-6 failed on GitHub-hosted runners by a few 1e-5
+            want = ref[key][mine]
+            close = dict(rtol=1e-5, atol=1e-5 * float(want.abs().max()), msg=f"rank {r} {key}")
+            torch.testing.assert_close(g[key][mine], want, **close)
             assert not g[key][others].any(), f"rank {r} has a {key} gradient on an expert it does not own"
     hit = torch.zeros(n, dtype=torch.bool)
     hit[case["idx"].flatten()] = True

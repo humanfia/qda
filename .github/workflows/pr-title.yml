@@ -1,0 +1,29 @@
+name: pr-title
+
+# The squash commit on main takes the pull request's title, so the title is the commit's subject line:
+# one or more [tag] prefixes, a space, then an imperative description. CONTRIBUTING.md lists the tags.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-title:
+    if: github.event.pull_request.user.type != 'Bot'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: title is "[tag] Description"
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          pattern='^(\[[a-z0-9][a-z0-9./-]*\])+ [A-Z0-9`].*[^.]$'
+          if [[ "$TITLE" =~ $pattern ]]; then
+            exit 0
+          fi
+          echo "::error::Title \"$TITLE\" does not match \"[tag] Description\": lower-case tags such as [quant], [kl], [agent], [engine], [docs], [ci], then a capitalised description with no trailing period. See CONTRIBUTING.md, Pull requests."
+          exit 1

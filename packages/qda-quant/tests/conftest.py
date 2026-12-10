@@ -21,7 +21,6 @@ CUDA is hidden from plain ``pytest`` by the repository's root ``conftest.py``.
 from __future__ import annotations
 
 import gc
-import os
 import sys
 import sysconfig
 from pathlib import Path
@@ -177,12 +176,3 @@ def triton_driver(python_headers):
     check = checks.check_triton_build()
     if not check.ok and "libcuda.so.1" in check.detail:
         pytest.skip("no libcuda.so.1 to link Triton's driver against (no NVIDIA driver on this host)")
-
-
-@pytest.fixture
-def gloo_ranks():
-    """Skips on a GitHub-hosted runner: the test spawns CPU ranks that talk over gloo, and there a rank process
-    is aborted (SIGABRT) before the ranks finish, while the same test passes on a developer's host. The test
-    needs a host that runs several gloo ranks side by side; it runs everywhere else, a self-hosted runner too."""
-    if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
-        pytest.skip("a GitHub-hosted runner aborts a gloo rank process of this multi-process test")

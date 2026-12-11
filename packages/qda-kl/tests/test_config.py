@@ -258,7 +258,7 @@ def test_a_third_party_scorer_loads_through_its_entry_point(tmp_path, monkeypatc
     fresh = Registry("scorers", dict(SCORERS._entries), group="qda_kl.scorers")
     monkeypatch.setattr(scorers, "SCORERS", fresh)
     monkeypatch.setattr(registry, "_plugins_loaded", False)
-    assert list(fresh) == ["constant", "topk"]
+    assert list(fresh) == ["constant", "sglang", "topk"]
     p = tmp_path / "c.yaml"
     p.write_text(
         yaml.safe_dump(

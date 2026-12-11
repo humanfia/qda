@@ -44,11 +44,17 @@ def test_yaml_blocks_validate(text):
 
 
 def test_shell_commands_exist(capsys):
-    lines = [shlex.split(x) for b in blocks("bash") for x in b.splitlines() if x.startswith("qda-kl ")]
+    lines = [
+        shlex.split(x)
+        for b in blocks("bash")
+        for x in b.replace("\\\n", " ").splitlines()
+        if x.startswith("qda-kl ")
+    ]
     assert {"ref", "score"} <= {argv[1] for argv in lines}
     for argv in lines:
         with pytest.raises(SystemExit):
-            cli.main([argv[1], "--help"])
+            verb = argv[1:3] if argv[1:3] in (["ref", "sglang"], ["ref", "merge"]) else argv[1:2]
+            cli.main([*verb, "--help"])
         usage = capsys.readouterr().out
         for flag in (a.split("=")[0] for a in argv if a.startswith("--")):
             assert flag in usage, f"{flag} is not an option of qda-kl {argv[1]}"

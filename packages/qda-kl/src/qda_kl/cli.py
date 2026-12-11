@@ -48,6 +48,10 @@ def main(argv: list[str] | None = None) -> int:
     """Parse ``qda-kl`` arguments and dispatch reference, scoring or generation-check commands."""
     line_buffered_stdout()
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:2] == ["ref", "sglang"]:
+        from qda_kl.sglang import ref_command
+
+        return ref_command(argv[2:])
     if argv[:2] == ["ref", "merge"]:
         from qda_kl.reference_merge import merge
 
@@ -72,7 +76,11 @@ def main(argv: list[str] | None = None) -> int:
         description="Build a reference once per original model, then score any checkpoint against it.",
     )
     sub = ap.add_subparsers(dest="verb", required=True)
-    r = sub.add_parser("ref", help="build a reference for an original model")
+    r = sub.add_parser(
+        "ref",
+        help="build a reference for an original model",
+        epilog="For frozen token sequences on a running SGLang server, see qda-kl ref sglang --help.",
+    )
     r.add_argument(
         "--model", required=True, help="the original model: a local directory or a Hub id (REPO[@REV])"
     )

@@ -100,6 +100,59 @@ This measures quantization error on the BF16 decode under vLLM, not `llama-serve
 sampler. To check those before shipping a GGUF, run `python -m qda_kl.gguf.run`
 ([GGUF for llama.cpp](formats.md#measure-a-gguf)).
 
+### A running SGLang endpoint
+
+For a short numerical comparison, `qda-kl` can read teacher-forced log probabilities from a running SGLang
+server. The client uses the native `/generate` API. Start the server with the checkpoint you want to read.
+Use a single base model and fixed weights for the duration of each command.
+
+If you already have a QDA reference, go straight to scoring. To build one through SGLang, save the original's
+prompt and continuation token IDs as JSONL. The zero-based `start` is the index of the first token to score.
+For example, this row scores the final three tokens. Supply IDs from your own model's tokenizer.
+
+```json
+{"id":"example#0","kind":"answer","domain":"example","tokens":[1,4,2,5,3],"start":2}
+```
+
+```bash
+qda-kl ref sglang --url http://localhost:30000 --model ./original \
+  --served-model-name teacher --tokens sequences.jsonl --out reference
+```
+
+Then point `qda-kl score score.yaml` at the candidate server. Both commands read the local checkpoint's
+config and tokenizer. A Hub ID pinned with `@REVISION` also works. Supply `served_model_name` when the
+server advertises an alias. For an authenticated server, `--api-key-env` on the CLI and `api_key_env`
+in the scorer config take the name of the environment variable containing its bearer key.
+
+```yaml
+checkpoint: ./candidate
+reference: ./reference
+out: ./score
+scorer:
+  sglang:
+    url: http://localhost:30001
+    served_model_name: candidate
+```
+
+Use this backend for parity checks on short traces. It requests the complete output vocabulary in blocks and
+applies QDA's masked log-sum-exp to the tail, including when nearly all the mass falls on one token. With
+`T` scored positions, vocabulary size `V`, `positions_per_request=P` and `ids_per_request=I`, one sequence
+takes `ceil(T/P) * ceil(V/I)` generation requests. Defaults are eight positions and 1,024 IDs. Both limits
+are configurable on the reference CLI and in the scorer. This cost matters for large vocabularies.
+
+The client compares the checkpoint tokenizers, checks the endpoint's reported identity at the start and end,
+and verifies requested-token scores against SGLang's own prompt scores. The config and tokenizer you provide
+must describe the actual deployment. Pin the server to the intended snapshot and record its activation
+dtype and kernel settings when comparing runs. Frozen IDs take generation and chat templating out of the comparison.
+For a live check against a separate Transformers forward pass, point the test at a small unquantized
+causal LM with weights available locally. The test compares every vocabulary log probability at five
+positions, including positions on both sides of a request boundary.
+
+```bash
+QDA_TEST_SGLANG_URL=http://localhost:30000 QDA_TEST_SGLANG_MODEL=./original QDA_TEST_SGLANG_NAME=teacher \
+  pytest -q -s packages/qda-kl/tests/test_sglang.py -k live
+```
+
 ## 3. Serve it
 
 ```bash

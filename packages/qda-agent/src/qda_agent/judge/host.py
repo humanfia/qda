@@ -65,6 +65,10 @@ def _candidate0_line(candidate0: Path) -> str:
     return line or f"use the checkpoint at {candidate0}"
 
 
+#: `qda` verbs an agent runs inside its own GPU jobs (`qsched`), never through the host: the host points there.
+JOB_ONLY_QDA = ("traces",)
+
+
 class JudgeHost:
     """Queue + judge + RPC server of one run.
 
@@ -630,6 +634,12 @@ class JudgeHost:
             args = qda_args(self, req.argv)[1] if req.verb == "qda" else rest(req.argv)
             sub = args[0] if args else None
             if sub is not None and sub not in ("-h", "--help") and sub not in verbs:
+                if req.verb == "qda" and sub in JOB_ONLY_QDA:
+                    return Reply.refuse(
+                        req.verb,
+                        f"`qda {sub}` runs inside a GPU job, not from this shell: call it from a `qsched` script"
+                        " (the job's `qda` is the real one)",
+                    )
                 return Reply.refuse(
                     req.verb, f"this search has no `{req.verb} {sub}`; it has: {', '.join(verbs)}"
                 )

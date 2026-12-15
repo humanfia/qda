@@ -69,6 +69,19 @@ def test_fp8_block_e8m0_scale():
     assert torch.equal(decode, ref_blocks(codes, scale, (128, 128)).to(torch.bfloat16))
 
 
+def test_fp8_block_bf16_and_f16_scales():
+    """FP8 checkpoints that store blockwise ``weight_scale_inv`` in BF16 or F16 match ``fp8_block``."""
+    codes = torch.randn(130, 256).to(torch.float8_e4m3fn)
+    config = {"quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]}}
+    for dtype_tag, torch_dtype in (("BF16", torch.bfloat16), ("F16", torch.float16)):
+        scale = (torch.rand(2, 2, dtype=torch.float32) + 0.5).to(torch_dtype)
+        headers = {"m.weight": ("F8_E4M3", [130, 256]), "m.weight_scale_inv": (dtype_tag, [2, 2])}
+        codec = codec_for(config, headers, "m.weight")
+        assert codec.name == "fp8_block"
+        decode = codec.decode({"m.weight": codes, "m.weight_scale_inv": scale}, torch.bfloat16)
+        assert torch.equal(decode, ref_blocks(codes, scale, (128, 128)).to(torch.bfloat16))
+
+
 def test_fp4_block_experts():
     """DeepSeek-V4-Flash's experts: e2m1 codes in I8, one E8M0 scale per row per 32 inputs."""
     codes = torch.randint(0, 16, (5, 64), dtype=torch.int64)

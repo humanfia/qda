@@ -78,6 +78,12 @@ def _quant_modules(tensors: Any) -> tuple[QuantWidth, ...]:
                 "wte.weight",
                 "word_embeddings.weight",
                 "lm_head.weight",
+                ".weight_scale_inv",
+                ".weight_scale",
+                ".scale",
+                ".input_scale",
+                ".weight_zero_point",
+                ".zero_point",
             )
         ):
             continue

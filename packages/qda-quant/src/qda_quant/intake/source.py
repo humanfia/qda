@@ -182,7 +182,7 @@ class Float(SourceCodec):
 
 
 class Fp8Block(SourceCodec):
-    """``F8_E4M3`` weights with one multiplicative scale per 128x128 block, stored F32 or E8M0."""
+    """``F8_E4M3`` weights with one multiplicative scale per 128x128 block, stored F32, BF16, F16, or E8M0."""
 
     name: ClassVar[str] = "fp8_block"
     block: ClassVar[tuple[int, int]] = (128, 128)
@@ -198,7 +198,7 @@ class Fp8Block(SourceCodec):
             if _dtype(header) != "F8_E4M3":
                 return False
             scale = _scale(headers, name)
-            if scale is None or _dtype(scale[1]) not in {"F32", "F8_E8M0"}:
+            if scale is None or _dtype(scale[1]) not in {"F32", "BF16", "F16", "F8_E8M0"}:
                 return False
             if _ceil_grid(header[1], self.block) != tuple(scale[1][1][-2:]):
                 return False

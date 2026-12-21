@@ -168,3 +168,19 @@ def test_the_judges_target_never_opens_cuda_and_is_none_when_the_driver_cannot_t
     monkeypatch.setattr(devices, "resolve_cards", lambda cards, proc=None, visible=None: [a, b][: len(cards)])
     assert run_target([0, 1]) is None, "an sm90 + sm100 mix: no one table, so no target is added"
     assert run_target([0]).arch == "sm90"
+
+
+def test_fp8_scale_tensors_are_ignored_in_group_size_check(tmp_path, capsys):
+    """2-D quantization scales (e.g. ``weight_scale_inv``) must not be treated as linear weights."""
+    m = header_model(
+        tmp_path / "qwen_fp8",
+        {
+            "model.layers.0.mlp.down_proj.weight": (4096, 14336),
+            "model.layers.0.mlp.down_proj.weight_scale_inv": (32, 112),
+            "model.layers.0.self_attn.q_proj.weight": (4096, 4096),
+            "model.layers.0.self_attn.q_proj.scale": (32, 32),
+        },
+    )
+    p = P.Prepare(str(m), tmp_path / "out", format="w4a16", cards=[0])
+    assert p.fmt.name == "w4a16-asym-g128"
+    assert "group size" not in capsys.readouterr().out

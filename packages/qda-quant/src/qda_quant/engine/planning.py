@@ -554,7 +554,7 @@ def compile_plan(
             if len(run_on) != len(devices):
                 log(
                     f"stage {s.name}: {', '.join(str(d) for d in run_on)} of this build's "
-                    f"{len(devices)} card(s), the fewest that hold it (the step takes at most {s.max_devices})"
+                    f"{len(devices)} card(s), the fewest that hold it (the step takes at most {s.device_limit()})"
                 )
     if over := next((p for p in stage_peaks if p.over_free), None):
         name, b = over.largest

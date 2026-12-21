@@ -27,6 +27,7 @@ def kd_terms(
     buffers: int = 0,
     tensors: int = 0,
     served: int = 0,
+    packed_bytes: int | None = None,
 ) -> tuple[tuple[str, int], ...]:
     """One `scale_kd` stage's footprint terms, in bytes, from sizes only (`ScaleKD.checkpoint_peak`).
 
@@ -62,7 +63,8 @@ def kd_terms(
         groups += hgroups
         zeros += 0 if hsym else hgroups
     # the student as `load_student` holds it: its fp32 delta is part of the load, the served parameter itself
-    student = quantized + packed + floats * bf16 + groups * (bf16 + fp32) + zeros + buffers
+    code_bytes = quantized if packed_bytes is None else packed_bytes
+    student = code_bytes + packed + floats * bf16 + groups * (bf16 + fp32) + zeros + buffers
     return (
         ("teacher", teacher),
         ("student", student),

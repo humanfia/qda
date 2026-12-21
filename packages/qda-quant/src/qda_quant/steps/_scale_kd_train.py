@@ -76,3 +76,75 @@ def kl_sequences(
         if backward:
             h.backward(hd.grad)
     return float(total)
+
+
+def kl_topk_loss(
+    topv: torch.Tensor, topi: torch.Tensor, log_rest: torch.Tensor, cand_logp: torch.Tensor
+) -> torch.Tensor:
+    """Differentiable Top-K + tail-bucket KL(teacher || student) per position ``[T]``."""
+    kl_top = (topv.exp() * (topv - cand_logp.gather(1, topi))).sum(-1)
+    cand_rest = torch.logsumexp(cand_logp.scatter(1, topi, float("-inf")), dim=-1)
+    has_rest = ~torch.isneginf(log_rest)
+    safe_lr = torch.where(has_rest, log_rest, torch.zeros_like(log_rest))
+    w_rest = torch.where(has_rest, safe_lr.exp(), torch.zeros_like(log_rest))
+    safe_cr = torch.where(has_rest, cand_rest, torch.zeros_like(cand_rest))
+    return kl_top + w_rest * (safe_lr - safe_cr)
+
+
+def kl_sequences_cached(
+    student: torch.nn.Module,
+    cache: Any,
+    rows: list[tuple[list[int], int, int]],
+    chunk: int,
+    norm: int,
+    in_device: torch.device,
+    out_device: torch.device,
+    backward: bool,
+    *,
+    entropy_weight: float = 0.0,
+    entropy_threshold: float = 1.42,
+) -> float:
+    """Offline Top-K KL(teacher || student) over `(ids, start, row_off)` rows on a possibly sharded student."""
+    ids = torch.zeros((len(rows), max(len(r) for r, _, _ in rows)), dtype=torch.long)
+    for b, (r, _, _) in enumerate(rows):
+        ids[b, : len(r)] = torch.tensor(r)
+    ids = ids.to(in_device)
+    sls = [(b, slice(p - 1, len(r) - 1)) for b, (r, p, _) in enumerate(rows)]
+    tv_parts, ti_parts, lr_parts = [], [], []
+    for r, p, row_off in rows:
+        tv, ti, lr = cache.slice_topk(row_off, len(r) - p, out_device)
+        tv_parts.append(tv)
+        ti_parts.append(ti)
+        lr_parts.append(lr)
+    topv = torch.cat(tv_parts)
+    topi = torch.cat(ti_parts)
+    log_rest = torch.cat(lr_parts)
+    s = cast(Any, student)
+    s_head = s.get_output_embeddings()
+    total = torch.zeros((), dtype=torch.float64, device=out_device)
+    with torch.set_grad_enabled(backward):
+        h = s.base_model(input_ids=ids).last_hidden_state
+        h = torch.cat([h[b, sl] for b, sl in sls])
+        hd = h.detach().requires_grad_(backward)
+        for a in range(0, hd.shape[0], chunk):
+            b = a + chunk
+            lps = torch.log_softmax(s_head(hd[a:b]).float(), -1)
+            kl = kl_topk_loss(topv[a:b], topi[a:b], log_rest[a:b], lps)
+            total += kl.detach().sum().double()
+            if backward:
+                if entropy_weight > 0.0:
+                    tv = topv[a:b]
+                    lr = log_rest[a:b]
+                    p_top = tv.exp()
+                    has_rest = ~torch.isneginf(lr)
+                    safe_lr = torch.where(has_rest, lr, torch.zeros_like(lr))
+                    p_rest = torch.where(has_rest, safe_lr.exp(), torch.zeros_like(lr))
+                    ent = -(p_top * tv).sum(-1) - p_rest * safe_lr
+                    w = torch.where(ent > entropy_threshold, 1.0 + entropy_weight, 1.0)
+                    w = w / (1.0 + 0.2 * entropy_weight)
+                    ((kl * w).sum() / norm).backward()
+                else:
+                    (kl.sum() / norm).backward()
+        if backward:
+            h.backward(hd.grad)
+    return float(total)

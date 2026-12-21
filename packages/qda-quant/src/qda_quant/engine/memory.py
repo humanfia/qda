@@ -524,7 +524,7 @@ def _stage_devices(
 
     from .residency import free_bytes
 
-    cap = getattr(step, "max_devices", None)
+    cap = step.device_limit() if hasattr(step, "device_limit") else getattr(step, "max_devices", None)
     if cap is None or len(devices) <= cap:
         return devices, _peaks(step.checkpoint_peak(ctx))
 

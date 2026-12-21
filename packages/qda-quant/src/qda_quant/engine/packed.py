@@ -542,21 +542,114 @@ def _module_stem(src: Packed, names: Any, name: str) -> str | None:
     return None
 
 
+def _move_to(obj: Any, device: torch.device) -> Any:
+    """Recursively move tensors in `obj` to `device`."""
+    if isinstance(obj, torch.Tensor):
+        return obj if obj.device == device else obj.to(device)
+    if isinstance(obj, tuple):
+        return tuple(_move_to(x, device) for x in obj)
+    if isinstance(obj, list):
+        return [_move_to(x, device) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _move_to(v, device) for k, v in obj.items()}
+    return obj
+
+
+def _find_layer_list(model: torch.nn.Module) -> tuple[str, torch.nn.ModuleList] | None:
+    """The decoder layer ModuleList ``(prefix, module_list)``, or None."""
+    best: tuple[str, torch.nn.ModuleList] | None = None
+    for name, mod in model.named_modules():
+        if isinstance(mod, torch.nn.ModuleList) and len(mod) > 0:
+            if best is None or len(mod) > len(best[1]):
+                best = (name, mod)
+    return best
+
+
+def _shard_assigner(
+    model: torch.nn.Module, devs: list[torch.device]
+) -> tuple[Callable[[str], torch.device], str | None, int, set[str]]:
+    """Return ``(device_of(module_name), layers_prefix, n_layers, tail_modules)``."""
+    if len(devs) == 1:
+        return (lambda _: devs[0]), None, 0, set()
+    found = _find_layer_list(model)
+    if found is None:
+        return (lambda _: devs[0]), None, 0, set()
+    prefix, layers = found
+    n_layers = len(layers)
+    parent_prefix = prefix.rpartition(".")[0]
+    head_mod = cast(Any, model).get_output_embeddings()
+    tail_mods: set[str] = set()
+    for name, mod in model.named_modules():
+        if mod is head_mod:
+            tail_mods.add(name)
+        elif parent_prefix and name.startswith(parent_prefix + "."):
+            rest = name[len(parent_prefix) + 1 :]
+            if "." not in rest and "norm" in rest.lower():
+                tail_mods.add(name)
+        elif not parent_prefix and "." not in name and "norm" in name.lower():
+            tail_mods.add(name)
+
+    def device_of(name: str) -> torch.device:
+        if name == prefix:
+            return devs[0]
+        if name.startswith(prefix + "."):
+            head = name[len(prefix) + 1 :].split(".", 1)[0]
+            if head.isdigit():
+                idx = int(head)
+                return devs[min(len(devs) - 1, (idx * len(devs)) // n_layers)]
+        for t in tail_mods:
+            if name == t or name.startswith(t + "."):
+                return devs[-1]
+        return devs[0]
+
+    return device_of, prefix, n_layers, tail_mods
+
+
+def _attach_shard_hooks(
+    model: torch.nn.Module,
+    prefix: str | None,
+    n_layers: int,
+    tail_mods: set[str],
+    device_of: Callable[[str], torch.device],
+) -> None:
+    """Attach forward pre-hooks that move activations across GPU shards."""
+    if prefix is None:
+        return
+
+    def hook_for(target: torch.device) -> Callable[..., Any]:
+        def _pre(_mod: torch.nn.Module, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
+            return _move_to(args, target), _move_to(kwargs, target)
+
+        return _pre
+
+    for i in range(n_layers):
+        layer_name = f"{prefix}.{i}"
+        model.get_submodule(layer_name).register_forward_pre_hook(
+            hook_for(device_of(layer_name)), with_kwargs=True
+        )
+    for t in tail_mods:
+        model.get_submodule(t).register_forward_pre_hook(hook_for(device_of(t)), with_kwargs=True)
+
+
 def load_student(
     src: Packed,
     scales: dict[str, tuple[torch.Tensor, torch.Tensor]],
     floats: dict[str, torch.Tensor],
-    device: torch.device,
+    device: torch.device | Sequence[torch.device],
     attn: str | None = None,
     grouped_experts: bool = False,
 ) -> torch.nn.Module:
-    """The checkpoint as a trainable model, on `device`."""
+    """The checkpoint as a trainable model, on `device` (or layer-sharded across `device` sequence)."""
     from accelerate import init_empty_weights
 
     from ..arch.adapters import fused_experts
     from ..intake.loading import load_model
     from ..intake.source_names import SourceNames
     from .served_modules import ServedLinear
+
+    devs = [device] if isinstance(device, torch.device) else list(device)
+    if not devs:
+        raise ValueError("load_student requires at least one device")
 
     # parameters come out on `meta`, every one of them overwritten below; buffers are computed on the CPU, where
     # a constructor gives the values `from_pretrained` gives (a card would give other last bits)
@@ -565,16 +658,18 @@ def load_student(
     # outside the context, `setattr` keeps one parameter object: tie before materializing, or the output head
     # would be allocated here and dropped again when it is tied after, a temporary as large as the head
     cast(Any, m).tie_weights()
+    device_of, prefix, n_layers, tail_mods = _shard_assigner(m, devs)
     names = SourceNames(src.path)
     stems = set(src.stems)
     float_banks: set[str] = set()
     for name, mod in list(m.named_modules()):
+        mod_dev = device_of(name)
         if fused_experts.is_bank(mod):
             if names.tensor(f"{name}.0.down_proj.weight_packed") is None:
                 # a bank `ignore` kept whole: the class's module stays, and only its two parameters are restored
                 float_banks.add(name)
                 continue
-            served = _served_experts(src, names, name, mod, scales, device, grouped_experts)
+            served = _served_experts(src, names, name, mod, scales, mod_dev, grouped_experts)
             stems -= {s for b in (served.gate_up, served.down) for p in b.parts for s, _ in p}
         else:
             stem = _module_stem(src, names, name) if isinstance(mod, torch.nn.Linear) else None
@@ -587,25 +682,27 @@ def load_student(
             if mod.bias is not None:
                 bias_name = names.tensor(name + ".bias")
                 assert bias_name is not None  # a model bias comes from the checkpoint
-                bias = src.tensor(bias_name).to(device)
+                bias = src.tensor(bias_name).to(mod_dev)
             nv: dict[str, torch.Tensor] = {}
             if src.format_of(stem).weight_type == "e2m1":
                 # the kernel decodes with weight_global_scale and cuts its input under input_global_scale
                 nv = {
-                    "gscale": src.global_scale(stem).to(device),
-                    "igscale": src.input_global_scale(stem).to(device),
+                    "gscale": src.global_scale(stem).to(mod_dev),
+                    "igscale": src.input_global_scale(stem).to(mod_dev),
                 }
-            served = ServedLinear(stem, q.to(device), None if z is None else z.to(device), s0.to(device),
-                                  delta.to(device), src.quantizer(stem), bias, **nv)  # fmt: skip
+            served = ServedLinear(stem, q.to(mod_dev), None if z is None else z.to(mod_dev), s0.to(mod_dev),
+                                  delta.to(mod_dev), src.quantizer(stem), bias, **nv)  # fmt: skip
         parent, _, leaf = name.rpartition(".")
         setattr(m.get_submodule(parent) if parent else m, leaf, served)
     if stems:
         raise Refused(f"{src.path}: quantized tensors of no Linear in the model: {sorted(stems)[:3]}")
-    _materialize(m, device)
+    _materialize(m, devs[0] if len(devs) == 1 else device_of)
     _cpu_buffers(m)
     _load_buffers(m, src, names)
     held = {f"{b}.{p}" for b in float_banks for p in (fused_experts.IN, fused_experts.DOWN)}
-    for name, p in m.named_parameters():
+    tied_head = m.get_output_embeddings()
+    tied_in = m.get_input_embeddings()
+    for name, p in m.named_parameters(remove_duplicate=(len(devs) == 1)):
         if name.endswith(".delta"):
             continue
         if name in held:
@@ -613,12 +710,23 @@ def load_student(
             continue
         key = names.tensor(name)
         if key is None:
+            if (
+                len(devs) > 1
+                and tied_head is not None
+                and tied_in is not None
+                and p is getattr(tied_head, "weight", None)
+            ):
+                with torch.no_grad():
+                    p.copy_(tied_in.weight.to(p.device, dtype=p.dtype))
+                continue
             raise Refused(f"{src.path}: no tensor for {name}")
         t = floats[key] if key in floats else src.tensor(key)
         with torch.no_grad():
             p.copy_(t.to(p.dtype))
     for p in m.parameters():
         p.requires_grad_(False)
+    if len(devs) > 1:
+        _attach_shard_hooks(m, prefix, n_layers, tail_mods, device_of)
     return m.eval()
 
 
@@ -828,32 +936,36 @@ def _served_experts(
                           torch.stack(deltas).to(device), q, **nv)  # fmt: skip
 
     gate_up, down = bank(("gate_proj", "up_proj")), bank(("down_proj",))
-    if (
-        gate_up.codes.shape[1:] != getattr(mod, fused_experts.IN).shape[1:]
-        or down.codes.shape[1:] != getattr(mod, fused_experts.DOWN).shape[1:]
-    ):
+    if (gate_up.out_features, gate_up.in_features) != getattr(mod, fused_experts.IN).shape[1:] or (
+        down.out_features,
+        down.in_features,
+    ) != getattr(mod, fused_experts.DOWN).shape[1:]:
         raise Refused(f"{name}: stored expert shapes do not match the model's banks")
     return ServedExperts(gate_up, down, cast(torch.nn.Module, mod.act_fn), grouped)
 
 
-def _materialize(model: torch.nn.Module, device: torch.device) -> None:
-    params: dict[torch.Tensor, torch.nn.Parameter] = {}
-    buffers: dict[torch.Tensor, torch.Tensor] = {}
-    for mod in model.modules():
+def _materialize(model: torch.nn.Module, device_or_fn: torch.device | Callable[[str], torch.device]) -> None:
+    device_of = device_or_fn if callable(device_or_fn) else (lambda _: device_or_fn)
+    params: dict[tuple[torch.Tensor, torch.device], torch.nn.Parameter] = {}
+    buffers: dict[tuple[torch.Tensor, torch.device], torch.Tensor] = {}
+    for mod_name, mod in model.named_modules():
+        device = device_of(mod_name)
         for name, p in mod.named_parameters(recurse=False):
             if not p.is_meta:
                 continue
-            fresh = params.get(p)
+            fresh = params.get((p, device))
             if fresh is None:
-                fresh = params[p] = torch.nn.Parameter(torch.empty_like(p, device=device), p.requires_grad)
+                fresh = params[(p, device)] = torch.nn.Parameter(
+                    torch.empty_like(p, device=device), p.requires_grad
+                )
             setattr(mod, name, fresh)
         for name, b in mod.named_buffers(recurse=False):
             if b.is_meta:
                 setattr(mod, name, torch.empty_like(b, device=device))
             elif b.device.type == "cpu" and device.type != "cpu":
-                fresh = buffers.get(b)
+                fresh = buffers.get((b, device))
                 if fresh is None:
-                    fresh = buffers[b] = b.to(device)
+                    fresh = buffers[(b, device)] = b.to(device)
                 setattr(mod, name, fresh)
 
 

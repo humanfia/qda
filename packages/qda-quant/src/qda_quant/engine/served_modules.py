@@ -63,6 +63,34 @@ def _gscale_rows(g: torch.Tensor, s0: torch.Tensor, rows: slice) -> torch.Tensor
     return g[rows] if g.shape[0] == s0.shape[0] > 1 else g
 
 
+def _can_pack4(quantizer: Quantizer, shape: tuple[int, ...]) -> bool:
+    """True when 4-bit integer codes can be packed 2-per-byte into uint8."""
+    return (
+        quantizer.fmt.weight_bits == 4
+        and not quantizer.fp8_weights
+        and quantizer.plan.scale_dtype != "nvfp4"
+        and shape[-1] % 2 == 0
+    )
+
+
+def _pack4(codes: torch.Tensor) -> tuple[torch.Tensor, int]:
+    """Pack 4-bit integer codes ``[..., in]`` into uint8 ``[..., in // 2]`` with an integer offset."""
+    c = codes.to(torch.int8)
+    offset = int(c.min().item())
+    if int(c.max().item()) - offset > 15:
+        raise ValueError(f"4-bit codes span [{offset}, {int(c.max().item())}] > 15")
+    shifted = (c - offset).to(torch.uint8)
+    packed = shifted[..., 0::2] | (shifted[..., 1::2] << 4)
+    return packed.contiguous(), offset
+
+
+def _unpack4(packed: torch.Tensor, offset: int) -> torch.Tensor:
+    """Unpack uint8 ``[..., in // 2]`` into signed int8 codes ``[..., in]``."""
+    lo = (packed & 0x0F).to(torch.int8) + offset
+    hi = (packed >> 4).to(torch.int8) + offset
+    return torch.stack((lo, hi), dim=-1).reshape(*packed.shape[:-1], -1)
+
+
 @dataclass(frozen=True)
 class Stored:
     """The frozen stored tensors of one quantized weight ``[out, in]``: a Linear, or one expert of a bank.
@@ -93,6 +121,17 @@ class Stored:
     igscale: torch.Tensor | None = None
     served: torch.Tensor | None = None
     chan: torch.Tensor | None = None
+    pack_offset: int | None = None
+
+    @property
+    def in_features(self) -> int:
+        """Unpacked input width."""
+        return self.codes.shape[-1] * 2 if self.pack_offset is not None else self.codes.shape[-1]
+
+    def unpack_codes(self, rows: slice = slice(None)) -> torch.Tensor:
+        """Unpacked codes ``[rows, in]`` (int8 or FP8 E4M3)."""
+        c = self.codes[rows]
+        return _unpack4(c, self.pack_offset) if self.pack_offset is not None else c
 
     @property
     def nvfp4(self) -> bool:
@@ -119,7 +158,7 @@ class Stored:
 
     def weight(self, delta: torch.Tensor, rows: slice = slice(None)) -> torch.Tensor:
         """Served weight rows ``[rows, in]`` in fp32 (bf16-exact for WNA16), differentiable in `delta`."""
-        q = self.codes[rows]
+        q = self.unpack_codes(rows)
         if self.q.fp8_weights:
             # the kernel multiplies the stored E4M3 value by the fp32 scale of its output channel; nothing is
             # rounded again, so the forward and the checkpoint hold the same scale
@@ -148,7 +187,7 @@ class Stored:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """A `split` module's ``weight(delta, rows)`` as (E4M3 part ``[rows, in]``, ``chan`` ``[rows, 1]``)."""
         s = (self.s0[rows].float() * delta.exp()).to(torch.bfloat16).float()  # `weight`'s ste_bf16, forward
-        return self.q.dequant_parts(self.codes[rows], s)
+        return self.q.dequant_parts(self.unpack_codes(rows), s)
 
     def decode(self, delta: torch.Tensor) -> torch.Tensor:
         """The served weight for `delta`, in the dtype the forward's matmul reads (see `matmul`)."""
@@ -163,7 +202,7 @@ class Stored:
         """
         if self.q.fp8_scales or self.q.fp8_weights or self.nvfp4:
             return self.weight(delta, rows).to(torch.bfloat16)
-        q = self.codes[rows]
+        q = self.unpack_codes(rows)
         g = self.q.group(q.shape[-1])
         s = _scale(self.s0[rows], delta).float().unsqueeze(-1)
         out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
@@ -185,7 +224,7 @@ class Stored:
         """
         if self.q.fp8_weights:
             # weight row r is code * s0[r] * exp(delta[r]): the sum of gw over the row's columns, times that scale
-            q = self.codes[rows]
+            q = self.unpack_codes(rows)
             return (gw * q.float()).sum(-1, keepdim=True) * self.s0[rows].float() * delta.exp()
         if self.q.fp8_scales:
             with torch.enable_grad():
@@ -193,7 +232,7 @@ class Stored:
                 return torch.autograd.grad(self.weight(d, rows), d, gw)[0]
         if self.nvfp4:
             return self._nvfp4_delta_grad(delta, gw, rows)
-        q = self.codes[rows]
+        q = self.unpack_codes(rows)
         g = self.q.group(q.shape[-1])
         x = q.to(torch.bfloat16).view(*q.shape[:-1], -1, g)
         if self.zero is not None:
@@ -211,7 +250,7 @@ class Stored:
         """
         from ..solve import nvfp4
 
-        q = self.codes[rows]
+        q = self.unpack_codes(rows)
         group = self.q.group(q.shape[-1])
         x = nvfp4.e2m1_values(nvfp4.codes_of_positions(q)).view(*q.shape[:-1], -1, group)
         gs = (gw.view_as(x) * x).sum(-1)
@@ -280,11 +319,15 @@ class ServedLinear(nn.Module):
         self.out_features, self.in_features = codes.shape
         self._w: torch.Tensor | None = None
         self._chan: torch.Tensor | None = None
-        # an FP8 weight keeps the E4M3 values and the fp32 scale the checkpoint stores; an integer or NVFP4 one
-        # keeps int8 codes and a bf16 scale
-        self.register_buffer(
-            "codes", codes if quantizer.fp8_weights else codes.to(torch.int8), persistent=False
-        )
+        # an FP8 weight keeps the E4M3 values and the fp32 scale the checkpoint stores; 4-bit integer weights
+        # pack 2-per-byte into uint8; other integer/NVFP4 weights keep int8 codes
+        if _can_pack4(quantizer, codes.shape):
+            packed, self._pack_offset = _pack4(codes)
+            stored_codes = packed
+        else:
+            self._pack_offset = None
+            stored_codes = codes if quantizer.fp8_weights else codes.to(torch.int8)
+        self.register_buffer("codes", stored_codes, persistent=False)
         self.register_buffer("zero", None if zero is None else zero.to(torch.int8), persistent=False)
         self.register_buffer(
             "s0", s0.float() if quantizer.fp8_weights else s0.to(torch.bfloat16), persistent=False
@@ -298,7 +341,16 @@ class ServedLinear(nn.Module):
     def stored(self) -> Stored:
         """The frozen tensors (on the module's current device), with the materialized weight if there is one."""
         return Stored(
-            self.codes, self.zero, self.s0, self.q, self.bias, self.gscale, self.igscale, self._w, self._chan
+            self.codes,
+            self.zero,
+            self.s0,
+            self.q,
+            self.bias,
+            self.gscale,
+            self.igscale,
+            self._w,
+            self._chan,
+            self._pack_offset,
         )
 
     @property
@@ -313,7 +365,16 @@ class ServedLinear(nn.Module):
         (no ``scales`` in ``trainable``) decodes once for the whole stage. Outside a step every call decodes.
         """
         with torch.no_grad():
-            st = Stored(self.codes, self.zero, self.s0, self.q, self.bias, self.gscale, self.igscale)
+            st = Stored(
+                self.codes,
+                self.zero,
+                self.s0,
+                self.q,
+                self.bias,
+                self.gscale,
+                self.igscale,
+                pack_offset=self._pack_offset,
+            )
             self._w, self._chan = st.weight_parts(self.delta) if st.split else (st.decode(self.delta), None)
 
     def weight(self, delta: torch.Tensor | None = None, rows: slice = slice(None)) -> torch.Tensor:
@@ -393,7 +454,13 @@ class ServedBank(nn.Module):
                 gscale.float().view(self.num_experts, 1, 1).expand(self.num_experts, self.out_features, 1)
             )
         self._w: torch.Tensor | None = None
-        self.register_buffer("codes", codes.to(torch.int8), persistent=False)
+        if _can_pack4(quantizer, codes.shape):
+            packed, self._pack_offset = _pack4(codes)
+            stored_codes = packed
+        else:
+            self._pack_offset = None
+            stored_codes = codes.to(torch.int8)
+        self.register_buffer("codes", stored_codes, persistent=False)
         self.register_buffer("zero", None if zero is None else zero.to(torch.int8), persistent=False)
         self.register_buffer("s0", s0.to(torch.bfloat16), persistent=False)
         self.register_buffer("gscale", None if gscale is None else gscale.contiguous(), persistent=False)
@@ -406,8 +473,16 @@ class ServedBank(nn.Module):
         z = None if self.zero is None else self.zero.reshape(n, -1)
         g = None if self.gscale is None else self.gscale.reshape(n, -1)
         w = None if self._w is None else self._w.reshape(n, self.in_features)
-        return Stored(self.codes.reshape(n, -1), z, self.s0.reshape(n, -1), self.q, gscale=g,
-                      igscale=self.igscale, served=w)  # fmt: skip
+        return Stored(
+            self.codes.reshape(n, -1),
+            z,
+            self.s0.reshape(n, -1),
+            self.q,
+            gscale=g,
+            igscale=self.igscale,
+            served=w,
+            pack_offset=self._pack_offset,
+        )
 
     @property
     def decodes_once(self) -> bool:
@@ -424,8 +499,15 @@ class ServedBank(nn.Module):
         z = None if self.zero is None else self.zero.reshape(n, -1)
         g = None if self.gscale is None else self.gscale.reshape(n, -1)
         with torch.no_grad():
-            st = Stored(self.codes.reshape(n, -1), z, self.s0.reshape(n, -1), self.q, gscale=g,
-                        igscale=self.igscale)  # fmt: skip
+            st = Stored(
+                self.codes.reshape(n, -1),
+                z,
+                self.s0.reshape(n, -1),
+                self.q,
+                gscale=g,
+                igscale=self.igscale,
+                pack_offset=self._pack_offset,
+            )
             w = st.decode(self.delta.reshape(-1, self.delta.shape[-1]))
             self._w = w.to(torch.bfloat16).view(self.num_experts, self.out_features, self.in_features)
 
@@ -458,8 +540,16 @@ class ServedBank(nn.Module):
         """Expert `e`'s frozen tensors (views into the bank), with its materialized weight if there is one."""
         z = None if self.zero is None else self.zero[e]
         g = None if self.gscale is None else self.gscale[e]
-        return Stored(self.codes[e], z, self.s0[e], self.q, gscale=g, igscale=self.igscale,
-                      served=None if self._w is None else self._w[e])  # fmt: skip
+        return Stored(
+            self.codes[e],
+            z,
+            self.s0[e],
+            self.q,
+            gscale=g,
+            igscale=self.igscale,
+            served=None if self._w is None else self._w[e],
+            pack_offset=self._pack_offset,
+        )
 
     def linear(self, x: torch.Tensor, e: int) -> torch.Tensor:
         """``x @ W_e^T`` through the served operator, differentiable in `x` and the bank's `delta`."""
@@ -579,7 +669,7 @@ class _ServedFn(torch.autograd.Function):
     def backward(ctx, gy):  # noqa: ANN001, ANN205
         x, delta = ctx.saved_tensors
         m: Stored = ctx.op
-        n_out, n_in = m.codes.shape
+        n_out, n_in = m.codes.shape[0], m.in_features
         x2, gy2 = x.reshape(-1, n_in), gy.reshape(-1, n_out)
         parts = m.act_parts
         if parts is None:

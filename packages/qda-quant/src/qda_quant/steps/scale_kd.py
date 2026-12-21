@@ -65,6 +65,7 @@ from pydantic import Field, PrivateAttr
 
 from ..engine import packed as P
 from ..step import Refused, StagePeak, Step
+from ._scale_kd_cache import TeacherCache
 from ._scale_kd_plan import (
     BATCHED_ROPE,
     _float_params,
@@ -84,6 +85,7 @@ from ._scale_kd_terms import (
 from ._scale_kd_train import (
     Batcher,
     kl_sequences,
+    kl_sequences_cached,
 )
 
 Trainable = Literal["scales", "norms", "gdn"]
@@ -148,12 +150,16 @@ class ScaleKD(Step):
 
     name = "scale_kd"
     kind = "checkpoint"
-    max_devices = 2  # the student and the optimizer, and the teacher on the second
-    paths = ("data",)
+    max_devices = 2  # online stays <= 2; offline teacher_cache allows up to 16 via device_limit()
+    paths = ("data", "teacher_cache")
     models = ("teacher",)
+
+    def device_limit(self) -> int | None:
+        return 16 if self.teacher_cache is not None else self.max_devices
 
     trainable: list[Trainable] = Field(default_factory=lambda: ["scales"], min_length=1)
     teacher: str | None = None
+    teacher_cache: str | None = None
     data: str | None = None
     #: the `data` rows the plan read, linted and checked; training uses them rather than reading the file again
     _read: list[dict] | None = PrivateAttr(default=None)
@@ -171,11 +177,13 @@ class ScaleKD(Step):
     grad_clip: float = 1.0
     seed: int = 0
     head_chunk: int = 1024
-    seqs_per_forward: int | None = Field(None, ge=1)
+    seqs_per_forward: int | None = Field(default=None, ge=1)
     attn: str | None = None
     checkpointing: bool = True
     experts: Literal["auto", "grouped", "loop"] = "auto"
     tf32: bool = False
+    entropy_weight: float = Field(default=0.0, ge=0.0)
+    entropy_threshold: float = Field(default=1.42, ge=0.0)
 
     def apply_checkpoint(self, src: Path, out: Path, run: P.CheckpointRun) -> None:
         """Train on the packed checkpoint `src`, write the result to `out`."""
@@ -183,26 +191,35 @@ class ScaleKD(Step):
         from ..intake.loading import load_model
 
         ck = P.Packed(src)
-        teacher_dir = self._teacher(ck.teacher() or run.teacher)  # checked at plan time (`check_checkpoint`)
-        dev = run.devices[0]  # the student, the optimizer and the loss
-        tdev = (
-            run.devices[1] if len(run.devices) > 1 else dev
-        )  # the teacher and its head (`check_checkpoint`)
         torch.backends.cuda.matmul.allow_tf32 = self.tf32
-        rows = self._rows(run, teacher_dir)
         t0 = time.perf_counter()
         scales, floats = ck.state(run.log)
+        dev = run.devices[0]
+        out_dev = run.devices[-1]
         grouped = self.experts == "grouped" or (self.experts == "auto" and dev.type == "cuda")
-        student = P.load_student(ck, scales, floats, dev, self.attn, grouped)
-        teacher = load_model(
-            teacher_dir, dtype=torch.bfloat16, device_map={"": str(tdev)}, attn_implementation=self.attn
-        ).eval()
-        if any(
-            isinstance(m, ServedExperts) for m in student.modules()
-        ):  # the teacher runs as the student does
-            teacher.set_experts_implementation("grouped_mm" if grouped else "eager")
-        for p in teacher.parameters():
-            p.requires_grad_(False)
+        cache: TeacherCache | None = None
+        teacher: Any = None
+        if self.teacher_cache is not None:
+            cache = TeacherCache(Path(self.teacher_cache))
+            rows: list[Any] = cache.sequences(self.max_len, self.max_seqs, exclude_splits={"holdout"})
+            teacher_dir = ck.teacher() or run.teacher or str(self.teacher_cache)
+            student = P.load_student(ck, scales, floats, run.devices, self.attn, grouped)
+            tdev_desc = f"offline cache {self.teacher_cache}"
+        else:
+            teacher_dir = self._teacher(ck.teacher() or run.teacher)
+            tdev = run.devices[1] if len(run.devices) > 1 else dev
+            rows = self._rows(run, teacher_dir)
+            student = P.load_student(ck, scales, floats, dev, self.attn, grouped)
+            teacher = load_model(
+                teacher_dir, dtype=torch.bfloat16, device_map={"": str(tdev)}, attn_implementation=self.attn
+            ).eval()
+            if any(
+                isinstance(m, ServedExperts) for m in student.modules()
+            ):  # the teacher runs as the student does
+                teacher.set_experts_implementation("grouped_mm" if grouped else "eager")
+            for p in teacher.parameters():
+                p.requires_grad_(False)
+            tdev_desc = f"teacher on {tdev}"
         served = P.served_modules(student)
         groups, masters, float_names = self._params(student, served)
         frozen = "scales" not in self.trainable
@@ -217,13 +234,24 @@ class ScaleKD(Step):
             )
             student.train()  # HF checkpoints only in train mode; these models have no dropout at 0
         load_s = time.perf_counter() - t0
+        sdev_desc = (
+            str(dev)
+            if len(run.devices) == 1
+            else f"{run.devices[0]}..{run.devices[-1]} ({len(run.devices)} cards)"
+        )
         run.log(
             f"scale_kd: {len(rows)} sequences, {sum(len(r[0]) for r in rows)} tokens; "
             + ", ".join(f"{g['name']} {sum(p.numel() for p in g['params']) / 1e6:.2f}M" for g in groups)
             + (f"; served weights decoded once per {'stage' if frozen else 'step'}" if once else "")
-            + f"; student on {dev}, teacher on {tdev}; loaded in {load_s:.0f} s"
+            + f"; student on {sdev_desc}, {tdev_desc}; loaded in {load_s:.0f} s"
         )
-        opt = torch.optim.Adam(groups, lr=self.lr, betas=self.betas, eps=self.eps, fused=dev.type == "cuda")
+        opt = torch.optim.Adam(
+            groups,
+            lr=self.lr,
+            betas=self.betas,
+            eps=self.eps,
+            fused=(len(run.devices) == 1 and dev.type == "cuda"),
+        )
         batcher = Batcher([len(r[0]) for r in rows], self.batch_tokens, self.seed)
         params = [p for g in groups for p in g["params"]]
         log: list[dict] = []
@@ -241,7 +269,21 @@ class ScaleKD(Step):
             assert spf is not None  # `compile_plan` resolved it (`resolve`)
             for a in range(0, len(order), spf):
                 group = order[a : a + spf]
-                kl += kl_sequences(student, teacher, group, self.head_chunk, n, dev, backward=True)
+                if cache is not None:
+                    kl += kl_sequences_cached(
+                        student,
+                        cache,
+                        group,
+                        self.head_chunk,
+                        n,
+                        dev,
+                        out_dev,
+                        backward=True,
+                        entropy_weight=self.entropy_weight,
+                        entropy_threshold=self.entropy_threshold,
+                    )
+                else:
+                    kl += kl_sequences(student, teacher, group, self.head_chunk, n, dev, backward=True)
             for mp, p in masters:
                 mp.grad = None if p.grad is None else p.grad.float()
                 p.grad = None
@@ -249,7 +291,11 @@ class ScaleKD(Step):
                 if p.grad is None:
                     p.grad = torch.zeros_like(p)
             grads = [p.grad for p in params]
-            gnorm = float(torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(g) for g in grads])))
+            gnorm = float(
+                torch.linalg.vector_norm(
+                    torch.stack([torch.linalg.vector_norm(g).to(out_dev) for g in grads])
+                )
+            )
             if not math.isfinite(kl) or not math.isfinite(gnorm):
                 raise FloatingPointError(f"scale_kd: step {step}: loss {kl}, gradient norm {gnorm}")
             if self.grad_clip and gnorm > self.grad_clip:
@@ -309,6 +355,9 @@ class ScaleKD(Step):
         """
         if self.seqs_per_forward is not None:
             return self
+        if self.teacher_cache is not None:
+            n = MAX_SEQS_PER_FORWARD if not batched_rope(config, config) else 1
+            return self.model_copy(update={"seqs_per_forward": n})
         from ..intake.loading import load_config
 
         default = P.Packed(source).teacher() if P.is_packed(source) else source
@@ -338,6 +387,33 @@ class ScaleKD(Step):
                     f"scale_kd.{field} has no effect without {kind!r} in trainable; "
                     f"add {kind!r} to scale_kd.trainable or leave {field} at its default"
                 )
+        if self.teacher_cache is not None:
+            cache = TeacherCache(Path(self.teacher_cache))
+            sv = ctx.config.get_text_config().vocab_size
+            if cache.vocab != sv:
+                raise Refused(f"scale_kd.teacher_cache: vocab {cache.vocab}, student {sv}")
+            if cache.tokenizer_dir is not None and _token_ids(cache.tokenizer_dir) != _token_ids(ctx.source):
+                raise Refused(f"scale_kd.teacher_cache: tokenizer does not match {ctx.source}")
+            if self.seqs_per_forward is not None and self.seqs_per_forward > 1:
+                if self.seqs_per_forward > MAX_SEQS_PER_FORWARD:
+                    raise Refused(
+                        f"scale_kd.seqs_per_forward {self.seqs_per_forward}: at most {MAX_SEQS_PER_FORWARD}"
+                    )
+                other = batched_rope(ctx.config, ctx.config)
+                if other:
+                    raise Refused(
+                        f"scale_kd.seqs_per_forward {self.seqs_per_forward}: rotary type {other!r} picks its "
+                        "frequencies from the padded length; use 1"
+                    )
+            if any(lg.banks for lg in ctx.graph.layers):
+                ctx.check_banks()
+                if ctx.plan_moe is None:
+                    raise Refused(f"scale_kd: no kernel plan serves routed experts in {ctx.fmt.name}")
+            for kind in set(self.trainable) - {"scales"}:
+                if not _float_params(ctx.meta, {kind}):
+                    raise Refused(f"scale_kd: trainable {kind!r}: the model has no such tensors")
+            cache.sequences(self.max_len, self.max_seqs, exclude_splits={"holdout"})
+            return
         if len(ctx.devices) > 2:
             raise Refused(
                 f"scale_kd runs on one card, or on two with the teacher on the second; this build has "
@@ -444,6 +520,41 @@ class ScaleKD(Step):
         head = _packed_head(ctx)  # `load_student` serves a packed head; its scale trains too
         head_params = head[0] * head[1] if head is not None else 0
         tensors += int(head is not None)
+        packed_bytes = (
+            quantized // 2
+            if ctx.fmt.weight_bits == 4 and ctx.fmt.weight_type != "fp8" and ctx.fmt.act != "nvfp4_block"
+            else quantized
+        )
+        served_bytes = (
+            ((quantized - banked) * (2 if ctx.fmt.act == "bf16" else 4) + banked * 2)
+            if decodes_once(ctx.fmt)
+            else 0
+        )
+        if self.teacher_cache is not None:
+            n_devs = len(ctx.devices)
+            shard_terms = partial(
+                kd_terms,
+                layers=max(1, -(-len(ctx.graph.layers) // n_devs)),
+                tokens=tokens,
+                hidden=hidden,
+                inter=inter,
+                vocab=vocab,
+                head_chunk=self.head_chunk,
+                quantized=-(-quantized // n_devs),
+                packed_bytes=-(-packed_bytes // n_devs),
+                floats=-(-(params - quantized - head_params) // n_devs),
+                groups=-(-groups // n_devs),
+                symmetric=ctx.fmt.symmetric,
+                head=head,
+                buffers=buffers,
+                tensors=max(1, -(-tensors // n_devs)),
+                served=-(-served_bytes // n_devs),
+            )
+            peaks = tuple(
+                StagePeak(self.name, str(d), free_bytes(d), _largest_first(shard_terms(teacher=0)))
+                for d in ctx.devices
+            )
+            return peaks[0] if n_devs == 1 else peaks
         terms = partial(
             kd_terms,
             layers=len(ctx.graph.layers),
@@ -453,6 +564,7 @@ class ScaleKD(Step):
             vocab=vocab,
             head_chunk=self.head_chunk,
             quantized=quantized,
+            packed_bytes=packed_bytes,
             floats=params - quantized - head_params,
             groups=groups,
             symmetric=ctx.fmt.symmetric,
@@ -461,9 +573,7 @@ class ScaleKD(Step):
             tensors=tensors,
             # NVFP4 and FP8 decode each served weight once (`decodes_once`): bf16, or fp32 where the kernel cuts
             # its input, except a bank's, which stays bf16 (its grouped matmul's dtype); other formats hold none
-            served=((quantized - banked) * (2 if ctx.fmt.act == "bf16" else 4) + banked * 2)
-            if decodes_once(ctx.fmt)
-            else 0,
+            served=served_bytes,
         )
         student = StagePeak(self.name, str(dev), free_bytes(dev), _largest_first(terms(teacher=0)))
         if len(ctx.devices) == 1:

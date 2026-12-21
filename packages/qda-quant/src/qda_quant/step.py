@@ -131,6 +131,10 @@ class Step(BaseModel):
     #: largest free first, whose priced peak (`checkpoint_peak`) fits, so no config has to name devices for it.
     max_devices: ClassVar[int | None] = None
 
+    def device_limit(self) -> int | None:
+        """Maximum cards this step instance may use (defaults to `max_devices`)."""
+        return self.max_devices
+
     #: File settings resolved beside a config file by `recipe.resolve_paths`; output paths are excluded.
     paths: ClassVar[tuple[str, ...]] = ()
     #: Model settings: local directories resolved beside the file, otherwise Hub ids.

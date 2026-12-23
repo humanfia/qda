@@ -463,4 +463,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # `python -m qda_quant.cli` runs this file as `__main__`, but the `qda.plugins` hooks register their commands
+    # (`traces`, `eval`, ...) on the imported `qda_quant.cli.COMMANDS`: run that module's `main`, as `qda` does.
+    from qda_quant.cli import main as _main
+
+    sys.exit(_main())

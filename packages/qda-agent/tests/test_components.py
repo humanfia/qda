@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,8 @@ from qda_agent import isolation
 from qda_agent.commands import request
 from qda_agent.components import COMPONENTS, Component, Fisher, Gencheck, Run
 from qda_agent.config import RunConfig
+from qda_agent.judge.host import JOB_ONLY_QDA
+from qda_agent.prepare import calib_thinking_note
 from qda_agent.run_sources import check
 from qda_agent.sched import LocalBackend, SchedConfig, Scheduler
 from qda_agent.sched.clock import FakeClock
@@ -218,6 +221,42 @@ def test_a_qda_verb_no_component_adds_is_refused_and_task_md_is_silent(tmp_path)
     ]:  # `--` ends the options, an abbreviated option takes its value, an unknown one is the verb
         assert a["exit"] != 0 and "this search has no `qda " in a["stderr"], a
     assert not (run / "work" / ".claude").exists()
+
+
+def test_a_job_only_qda_verb_is_pointed_at_a_job(tmp_path):
+    """`qda traces` from the shell is refused with where it runs; an unknown verb keeps the general refusal."""
+    asks = [["qda", "traces", "m", "p.jsonl", "out", "--max-tokens", "8", "--seed", "0"], ["qda", "nope"]]
+    _, asked = _scripted(tmp_path, list(Qda.preset), asks)
+    assert asked[0]["exit"] != 0, asked[0]
+    assert (
+        "`qda traces` runs inside a GPU job, not from this shell: call it from a `qsched` script"
+        " (the job's `qda` is the real one)" in asked[0]["stderr"]
+    )
+    assert "this search has no `qda traces`" not in asked[0]["stderr"]
+    assert asked[1]["exit"] != 0 and "this search has no `qda nope`; it has: " in asked[1]["stderr"]
+
+
+def test_every_qda_verb_task_md_and_the_wiki_name_is_reachable(tmp_path):
+    """Each `qda VERB` the default toolset's TASK.md, its thinking-model calibration line and its wiki name is a
+    verb the host answers or one it points at a GPU job (`JOB_ONLY_QDA`)."""
+    run, _ = _scripted(tmp_path, list(Qda.preset), [])
+    texts = {"TASK.md": (run / "work" / "TASK.md").read_text()}
+    wiki = run / "overlay" / ".claude" / "skills" / "quant-methods"
+    texts |= {str(p.relative_to(wiki)): p.read_text() for p in sorted(wiki.rglob("*")) if p.is_file()}
+    calib = tmp_path / "calib.jsonl"
+    calib.write_text('{"text": "t"}\n')
+    template = {"families": ["chatml"], "reasoning": True, "think_markers": True}
+    calib.with_name(calib.name + ".meta.json").write_text(json.dumps({"thinking": {"template": template}}))
+    texts["calib_thinking_note"] = calib_thinking_note(calib)
+    host = json.loads((run / "manifest.json").read_text())["subcommands"]["qda"]
+    named = {
+        (verb, where) for where, text in texts.items() for verb in re.findall(r"\bqda ([a-z][a-z_-]*)", text)
+    }
+    assert {verb for verb, _ in named} >= {"build", "traces"}  # the scan reads what it is meant to
+    unreachable = sorted(
+        (verb, where) for verb, where in named if verb not in host and verb not in JOB_ONLY_QDA
+    )
+    assert not unreachable, unreachable
 
 
 @pytest.mark.skipif(not shutil.which("bwrap"), reason="needs bwrap")
